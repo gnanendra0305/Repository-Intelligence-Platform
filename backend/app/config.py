@@ -23,4 +23,9 @@ class Settings:
     # Network timeout for external calls (seconds)
     REQUEST_TIMEOUT_SECONDS: float = 12.0
 
+    # M2.1 Collector Caching Configuration
+    CACHE_ENABLED: bool = os.getenv("GITHUB_CACHE_ENABLED", "true").lower() in ("true", "1", "yes")
+    CACHE_TTL_SECONDS: int = int(os.getenv("GITHUB_CACHE_TTL_SECONDS", "3600"))
+    CACHE_MAX_ENTRIES: int = int(os.getenv("GITHUB_CACHE_MAX_ENTRIES", "1000"))
+
 settings = Settings()
