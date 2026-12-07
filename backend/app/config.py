@@ -11,6 +11,7 @@ class Settings:
     
     # GitHub API configuration
     GITHUB_API_BASE_URL: str = "https://api.github.com"
+    # Optional personal access token to increase rate limits and enable GraphQL queries
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "").strip()
     
     # CORS Origins
