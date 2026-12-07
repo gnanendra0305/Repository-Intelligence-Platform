@@ -22,6 +22,7 @@ class APIBudgetTracker:
     """
 
     def __init__(self, repositories_count: int = 1):
+        # Ensure at least 1 repository is counted so the budget formula stays non-zero.
         self.repositories_count = max(1, repositories_count)
         self.endpoints_called: Set[str] = set()
         self.pages_requested = 0
