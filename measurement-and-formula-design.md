@@ -67,7 +67,7 @@ methodological supporting paper. This document uses the registration form's assi
 | `S5.pdf` | Xiao, He, Xu, Zhang, Zhou — *How Early Participation Determines Long-Term Sustained Activity* | **not in the list** |
 | *(missing)* | Xia et al. — *Predicting Health Indicators* | **Supporting 6 — no PDF present** |
 
-**[FACT]** No file named `BasePaper(2).pdf` exists; the file is `BasePaper.pdf`.
+
 
 **[REC]** Either add S5 to the reference list or drop it from the source set, and obtain the Xia et
 al. PDF. This document cites S5 where it is genuinely used and **makes no claims about Xia et al.
