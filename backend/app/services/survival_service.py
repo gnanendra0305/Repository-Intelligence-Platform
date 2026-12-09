@@ -377,6 +377,7 @@ class RepositorySurvivalService:
         created_dt = None
         if created_str:
             try:
+                # Standardize trailing 'Z' to explicit UTC offset before lifespan subtraction
                 created_dt = datetime.datetime.fromisoformat(created_str.replace("Z", "+00:00"))
             except Exception:
                 pass
