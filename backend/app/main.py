@@ -317,12 +317,20 @@ async def mine_repository_post(payload: RepositoryMiningRequest):
 async def mine_repository_get(
     url: str = Query(..., description="GitHub repository URL or owner/repo"),
     max_pages: int = Query(3, ge=1, le=50, description="Max pagination pages per category"),
-    per_page: int = Query(100, ge=1, le=100, description="Items per page")
+    per_page: int = Query(100, ge=1, le=100, description="Items per page"),
+    since: Optional[str] = Query(None, description="ISO-8601 timestamp for incremental sync"),
+    use_cache: bool = Query(True, description="Whether to utilize and update API cache"),
 ):
     """
     GET endpoint for repository mining pipeline to allow easy browser or cURL testing.
     """
-    req = RepositoryMiningRequest(url=url, max_pages_per_category=max_pages, per_page=per_page)
+    req = RepositoryMiningRequest(
+        url=url,
+        max_pages_per_category=max_pages,
+        per_page=per_page,
+        since=since,
+        use_cache=use_cache,
+    )
     return await mine_repository_post(req)
 
 
@@ -383,6 +391,31 @@ async def mine_repository_graphql_post(payload: GraphQLMiningRequest):
                 message=str(e),
             ).model_dump()
         )
+
+
+@app.get(
+    f"{settings.API_V1_PREFIX}/repository/mine/graphql",
+    response_model=GraphQLMiningResponse,
+    tags=["Repository Mining (M0.2 GraphQL)"]
+)
+async def mine_repository_graphql_get(
+    url: str = Query(..., description="GitHub repository URL or owner/repo"),
+    max_prs: int = Query(100, ge=1, le=500, description="Max pull requests to collect"),
+    max_issues: int = Query(100, ge=1, le=500, description="Max issues to collect"),
+    max_commits: int = Query(100, ge=1, le=500, description="Max commits to collect"),
+    since: Optional[str] = Query(None, description="ISO-8601 timestamp for incremental sync"),
+    use_cache: bool = Query(True, description="Whether to utilize and update API cache"),
+):
+    """GET endpoint for GraphQL repository mining pipeline."""
+    req = GraphQLMiningRequest(
+        url=url,
+        max_prs=max_prs,
+        max_issues=max_issues,
+        max_commits=max_commits,
+        since=since,
+        use_cache=use_cache,
+    )
+    return await mine_repository_graphql_post(req)
 
 
 @app.post(
@@ -658,6 +691,58 @@ async def generate_report_get(url: str = Query(..., description="Repository URL 
     """GET convenience endpoint to generate full health report for a repository URL."""
     req = GenerateReportRequest(url=url)
     return await generate_report_post(req)
+
+
+# ---------------------------------------------------------
+# M2.1: Collector Diagnostics & Cache Management
+# ---------------------------------------------------------
+
+@app.get(
+    f"{settings.API_V1_PREFIX}/collector/cache",
+    tags=["Collector Management (M2.1)"]
+)
+async def get_collector_cache_stats():
+    """M2.1: Returns telemetry stats and health metrics for the collector in-memory cache."""
+    from .services.cache_service import cache_service
+    return {"success": True, "data": cache_service.get_stats()}
+
+
+@app.delete(
+    f"{settings.API_V1_PREFIX}/collector/cache",
+    tags=["Collector Management (M2.1)"]
+)
+async def clear_collector_cache():
+    """M2.1: Flushes all cached repository entries and resets cache hit/miss counters."""
+    from .services.cache_service import cache_service
+    cache_service.clear()
+    return {"success": True, "message": "Collector cache cleared successfully."}
+
+
+@app.get(
+    f"{settings.API_V1_PREFIX}/collector/budget",
+    tags=["Collector Management (M2.1)"]
+)
+async def calculate_api_budget(
+    repositories: int = Query(1, ge=1, description="Number of repositories"),
+    endpoints: int = Query(5, ge=1, description="Number of endpoints per repository"),
+    pages: int = Query(3, ge=1, description="Average pages requested per endpoint"),
+):
+    """
+    M2.1: Computes theoretical API budget using formula: Requests = Repositories × Endpoints × Pages.
+    """
+    from .services.budget_service import budget_service
+    calculated = budget_service.estimate_request_budget(repositories, endpoints, pages)
+    return {
+        "success": True,
+        "formula": "Requests = Repositories × Endpoints × Pages",
+        "inputs": {
+            "repositories": repositories,
+            "endpoints": endpoints,
+            "pages": pages,
+        },
+        "calculated_requests": calculated,
+    }
+
 
 
 

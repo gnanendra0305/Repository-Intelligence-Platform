@@ -26,6 +26,8 @@ from ..schemas.mining import (
     CommitRecord,
     ContributorRecord,
     RepositoryMiningData,
+    APIBudgetDiagnostics,
+    IncrementalSyncDiagnostics,
 )
 from ..schemas.graphql_mining import (
     GraphQLRateLimit,
@@ -33,6 +35,9 @@ from ..schemas.graphql_mining import (
     GraphQLMiningMetadata,
     GraphQLMiningResponse,
 )
+from .cache_service import cache_service
+from .budget_service import budget_service
+from .mining_service import mining_service, _parse_iso_datetime
 
 logger = logging.getLogger("rip-graphql")
 
@@ -221,10 +226,13 @@ class GitHubGraphQLService:
     ) -> GraphQLMiningResponse:
         """
         Mines repository metadata, pull requests, issues, commits, and contributors
-        using cursor-based GraphQL queries.
+        using cursor-based GraphQL queries with caching, incremental collection, and API budget tracking.
         """
         owner, repo = parse_github_repo(request.url)
+        full_name = f"{owner}/{repo}"
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        budget_tracker = budget_service.create_tracker(repositories_count=1)
 
         variables = {
             "owner": owner,
@@ -244,87 +252,183 @@ class GitHubGraphQLService:
         latest_rate_limit = GraphQLRateLimit(limit=5000, cost=1, remaining=5000, reset_at=now_iso)
         errors: List[str] = []
         warnings: List[str] = []
+        from_cache = False
+        raw_response: Optional[Dict[str, Any]] = None
 
-        # Execute primary query
-        try:
-            raw_response = await self.execute_query(
-                query=REPOSITORY_GRAPHQL_QUERY,
-                variables=variables,
-                client=client,
-            )
-            pages_fetched += 1
+        cache_key = cache_service.generate_key("graphql", full_name, "repository", variables)
 
-            # Update rate limit snapshot
-            rl_data = raw_response.get("data", {}).get("rateLimit")
-            if rl_data:
-                latest_rate_limit = GraphQLRateLimit(
-                    limit=rl_data.get("limit", 5000),
-                    cost=rl_data.get("cost", 1),
-                    remaining=rl_data.get("remaining", 5000),
-                    reset_at=rl_data.get("resetAt"),
+        if request.use_cache:
+            try:
+                cached_data = cache_service.get(cache_key)
+                if cached_data is not None:
+                    raw_response, cached_rl = cached_data
+                    from_cache = True
+                    pages_fetched = 1
+                    if cached_rl:
+                        latest_rate_limit = GraphQLRateLimit(**cached_rl)
+            except Exception as e:
+                logger.warning("GraphQL cache retrieval error: %s", str(e))
+                from_cache = False
+                raw_response = None
+
+        # Execute query if not cached
+        if not from_cache:
+            try:
+                raw_response = await self.execute_query(
+                    query=REPOSITORY_GRAPHQL_QUERY,
+                    variables=variables,
+                    client=client,
                 )
+                pages_fetched += 1
 
-            repo_node = raw_response.get("data", {}).get("repository")
-            if not repo_node:
-                raise ValueError(f"Repository '{owner}/{repo}' not found or inaccessible via GraphQL.")
-
-            # 1. Transform Repository Metadata
-            repo_info = self._transform_repo_info(repo_node, owner, repo, now_iso)
-
-            # 2. Transform Pull Requests
-            pr_data = repo_node.get("pullRequests", {})
-            pr_nodes = pr_data.get("nodes", [])
-            for node in pr_nodes:
-                all_prs.append(self._transform_pr_node(node, owner, repo))
-
-            # 3. Transform Issues
-            issue_data = repo_node.get("issues", {})
-            issue_nodes = issue_data.get("nodes", [])
-            for node in issue_nodes:
-                all_issues.append(self._transform_issue_node(node, owner, repo))
-
-            # 4. Transform Commits
-            branch_ref = repo_node.get("defaultBranchRef") or {}
-            target = branch_ref.get("target") or {}
-            history = target.get("history") or {}
-            commit_nodes = history.get("nodes", [])
-            for node in commit_nodes:
-                all_commits.append(self._transform_commit_node(node, owner, repo))
-
-            # 5. Transform Mentionable Contributors
-            mention_nodes = repo_node.get("mentionableUsers", {}).get("nodes", [])
-            for idx, user_node in enumerate(mention_nodes):
-                all_contributors.append(
-                    ContributorRecord(
-                        id=idx + 1,
-                        login=user_node.get("login", ""),
-                        avatar_url=user_node.get("avatarUrl"),
-                        contributions_count=1,
-                        html_url=f"https://github.com/{user_node.get('login', '')}",
+                # Update rate limit snapshot
+                rl_data = raw_response.get("data", {}).get("rateLimit")
+                if rl_data:
+                    latest_rate_limit = GraphQLRateLimit(
+                        limit=rl_data.get("limit", 5000),
+                        cost=rl_data.get("cost", 1),
+                        remaining=rl_data.get("remaining", 5000),
+                        reset_at=rl_data.get("resetAt"),
                     )
-                )
 
-        except Exception as e:
-            logger.error("GraphQL mining error for %s/%s: %s", owner, repo, str(e))
-            errors.append(str(e))
+                if request.use_cache and "data" in raw_response:
+                    try:
+                        cache_service.set(
+                            cache_key,
+                            (raw_response, latest_rate_limit.model_dump()),
+                        )
+                    except Exception as e:
+                        logger.warning("GraphQL cache store error: %s", str(e))
 
-        status_str = "complete" if not errors else "partial"
-        metadata = GraphQLMiningMetadata(
-            repository_full_name=f"{owner}/{repo}",
-            collection_timestamp=now_iso,
-            status=status_str,
-            rate_limit=latest_rate_limit,
-            pages_fetched=pages_fetched,
-            errors=errors,
-            warnings=warnings,
+            except Exception as e:
+                logger.error("GraphQL mining error for %s/%s: %s", owner, repo, str(e))
+                errors.append(str(e))
+                raw_response = None
+
+        if raw_response:
+            try:
+                repo_node = raw_response.get("data", {}).get("repository")
+                if not repo_node:
+                    raise ValueError(f"Repository '{owner}/{repo}' not found or inaccessible via GraphQL.")
+
+                # 1. Transform Repository Metadata
+                repo_info = self._transform_repo_info(repo_node, owner, repo, now_iso)
+
+                since_dt = _parse_iso_datetime(request.since) if request.since else None
+
+                # 2. Transform Pull Requests
+                pr_data = repo_node.get("pullRequests", {})
+                pr_nodes = pr_data.get("nodes", [])
+                for node in pr_nodes:
+                    pr_rec = self._transform_pr_node(node, owner, repo)
+                    if since_dt:
+                        pr_dt = _parse_iso_datetime(pr_rec.created_at)
+                        if pr_dt and pr_dt < since_dt:
+                            continue
+                    all_prs.append(pr_rec)
+
+                # 3. Transform Issues
+                issue_data = repo_node.get("issues", {})
+                issue_nodes = issue_data.get("nodes", [])
+                for node in issue_nodes:
+                    issue_rec = self._transform_issue_node(node, owner, repo)
+                    if since_dt:
+                        issue_dt = _parse_iso_datetime(issue_rec.created_at)
+                        if issue_dt and issue_dt < since_dt:
+                            continue
+                    all_issues.append(issue_rec)
+
+                # 4. Transform Commits
+                branch_ref = repo_node.get("defaultBranchRef") or {}
+                target = branch_ref.get("target") or {}
+                history = target.get("history") or {}
+                commit_nodes = history.get("nodes", [])
+                for node in commit_nodes:
+                    commit_rec = self._transform_commit_node(node, owner, repo)
+                    if since_dt:
+                        c_dt = _parse_iso_datetime(commit_rec.author_date or commit_rec.committer_date)
+                        if c_dt and c_dt < since_dt:
+                            continue
+                    all_commits.append(commit_rec)
+
+                # 5. Transform Mentionable Contributors
+                mention_nodes = repo_node.get("mentionableUsers", {}).get("nodes", [])
+                for idx, user_node in enumerate(mention_nodes):
+                    all_contributors.append(
+                        ContributorRecord(
+                            id=idx + 1,
+                            login=user_node.get("login", ""),
+                            avatar_url=user_node.get("avatarUrl"),
+                            contributions_count=1,
+                            html_url=f"https://github.com/{user_node.get('login', '')}",
+                        )
+                    )
+
+            except Exception as e:
+                logger.error("GraphQL transformation error for %s/%s: %s", owner, repo, str(e))
+                errors.append(str(e))
+
+        # Record API budget metrics
+        budget_tracker.record_endpoint_call(
+            endpoint_name="graphql",
+            pages=pages_fetched,
+            from_cache=from_cache,
+            graphql_cost=latest_rate_limit.cost if not from_cache else 0,
         )
+        budget_tracker.update_rate_limit(
+            remaining=latest_rate_limit.remaining,
+            limit=latest_rate_limit.limit,
+            reset_str=latest_rate_limit.reset_at,
+        )
+        api_budget = budget_tracker.calculate_budget()
 
-        mining_data = RepositoryMiningData(
+        # Handle incremental merge or baseline
+        incoming_data = RepositoryMiningData(
             repository=repo_info,
             pull_requests=all_prs,
             issues=all_issues,
             commits=all_commits,
             contributors=all_contributors,
+        )
+
+        if request.existing_data is not None or request.since is not None:
+            mining_data, sync_diag = mining_service.merge_mining_data(
+                existing=request.existing_data,
+                incoming=incoming_data,
+                since_timestamp=request.since,
+            )
+        else:
+            mining_data = incoming_data
+            baseline_total = (
+                (1 if repo_info else 0)
+                + len(all_prs)
+                + len(all_issues)
+                + len(all_commits)
+                + len(all_contributors)
+            )
+            sync_diag = IncrementalSyncDiagnostics(
+                is_incremental=False,
+                since_timestamp=None,
+                last_synced_at=None,
+                records_added=baseline_total,
+                records_updated=0,
+                records_retained=0,
+                total_records=baseline_total,
+            )
+
+        status_str = "complete" if not errors and repo_info is not None else ("partial" if mining_data.pull_requests or mining_data.commits else "failed")
+        metadata = GraphQLMiningMetadata(
+            repository_full_name=full_name,
+            collection_timestamp=now_iso,
+            status=status_str,
+            rate_limit=latest_rate_limit,
+            pages_fetched=pages_fetched,
+            api_budget=api_budget,
+            incremental_sync=sync_diag,
+            cache_hit=from_cache,
+            cached_requests_avoided=1 if from_cache else 0,
+            errors=errors,
+            warnings=warnings,
         )
 
         success = len(errors) == 0 and repo_info is not None

@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field, ConfigDict
 from .mining import (
     RepositoryMiningData,
     RateLimitInfo,
+    APIBudgetDiagnostics,
+    IncrementalSyncDiagnostics,
 )
 
 
@@ -35,6 +37,18 @@ class GraphQLMiningRequest(BaseModel):
     max_commits: int = Field(
         default=100, ge=1, le=500, description="Max commits to collect via cursor pagination"
     )
+    since: Optional[str] = Field(
+        default=None,
+        description="ISO-8601 timestamp string for incremental sync. Collects records updated/created since this date."
+    )
+    existing_data: Optional[RepositoryMiningData] = Field(
+        default=None,
+        description="Existing records from prior collections to merge incrementally without duplicates."
+    )
+    use_cache: bool = Field(
+        default=True,
+        description="Whether to utilize and update API cache."
+    )
 
 
 class GraphQLMiningMetadata(BaseModel):
@@ -46,6 +60,16 @@ class GraphQLMiningMetadata(BaseModel):
     status: str  # 'complete', 'partial', 'failed'
     rate_limit: GraphQLRateLimit
     pages_fetched: int
+    api_budget: APIBudgetDiagnostics = Field(
+        default_factory=APIBudgetDiagnostics,
+        description="API budget metrics according to Requests = Repositories × Endpoints × Pages",
+    )
+    incremental_sync: IncrementalSyncDiagnostics = Field(
+        default_factory=IncrementalSyncDiagnostics,
+        description="Incremental sync record counters and timestamps",
+    )
+    cache_hit: bool = Field(False, description="True if response was served from cache")
+    cached_requests_avoided: int = Field(0, description="Count of API calls saved by caching")
     errors: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
 
