@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import logging
 import re
 from typing import Dict, Any, Tuple, Optional, List
 import httpx
@@ -7,6 +8,9 @@ import httpx
 from ..config import settings
 from ..schemas.repository import RepositoryInfo
 from ..utils.validators import parse_github_repo
+from .cache_service import cache_service
+
+logger = logging.getLogger("rip-github")
 
 
 LINK_REL_REGEX = re.compile(r'<([^>]+)>\s*;\s*rel="([^"]+)"')
@@ -174,6 +178,14 @@ class GitHubService:
             last_response = response
             meta = extract_rate_limit_meta(response.headers)
 
+            if response.status_code == 401 and "Authorization" in headers:
+                logger.warning(
+                    "Configured GITHUB_TOKEN returned HTTP 401 for %s; falling back to unauthenticated public GitHub request.",
+                    url,
+                )
+                headers = {k: v for k, v in headers.items() if k != "Authorization"}
+                continue
+
             if response.status_code in (403, 429) and is_rate_limit_response(response, meta["remaining"]):
                 retry_after = meta["retry_after"]
                 # Primary quota exhaustion will not recover within a request; do not retry-loop.
@@ -219,13 +231,25 @@ class GitHubService:
         max_pages: int = 3,
         owner: Optional[str] = None,
         repo: Optional[str] = None,
+        use_cache: bool = True,
     ) -> Tuple[List[Any], Dict[str, Any]]:
         """
         Fetch list endpoints across multiple pages using GitHub Link headers.
 
         Returns (items, diagnostics) where diagnostics includes pages_fetched, has_more,
-        warnings, error_message, status, and rate_limit.
+        warnings, error_message, status, rate_limit, and from_cache indicator.
         """
+        # 1. Check cache if repository context is provided
+        if use_cache and owner and repo:
+            cache_params = {**(params or {}), "per_page": per_page, "max_pages": max_pages}
+            cache_key = cache_service.generate_key("rest", f"{owner}/{repo}", url, cache_params)
+            cached_data = cache_service.get(cache_key)
+            if cached_data is not None:
+                cached_items, cached_diag = cached_data
+                diag_result = dict(cached_diag)
+                diag_result["from_cache"] = True
+                return list(cached_items), diag_result
+
         collected: List[Any] = []
         pages_fetched = 0
         has_more = False
@@ -307,7 +331,7 @@ class GitHubService:
                 has_more = False
                 next_url = None
 
-        if has_more and pages_fetched >= max_pages:
+        if has_more and not error_message and pages_fetched >= max_pages:
             warnings.append(
                 f"Reached maximum configured pages ({max_pages}). "
                 "Additional uncollected records remain on GitHub; this dataset is not complete."
@@ -319,7 +343,7 @@ class GitHubService:
         elif error_message or has_more:
             status = "partial"
 
-        return collected, {
+        diag_dict = {
             "pages_fetched": pages_fetched,
             "has_more": has_more,
             "warnings": warnings,
@@ -327,9 +351,24 @@ class GitHubService:
             "status": status,
             "rate_limit": rate_meta,
             "records_raw": len(collected),
+            "from_cache": False,
         }
 
-    async def fetch_repository(self, url_or_identifier: str) -> Tuple[RepositoryInfo, Dict[str, Any]]:
+        # Cache successful or partial non-fatal collections
+        if use_cache and owner and repo and status in ("success", "partial") and not error_message:
+            cache_params = {**(params or {}), "per_page": per_page, "max_pages": max_pages}
+            cache_key = cache_service.generate_key("rest", f"{owner}/{repo}", url, cache_params)
+            diag_to_cache = dict(diag_dict)
+            diag_to_cache["from_cache"] = True
+            cache_service.set(cache_key, (collected, diag_to_cache))
+
+        return collected, diag_dict
+
+    async def fetch_repository(
+        self,
+        url_or_identifier: str,
+        use_cache: bool = True,
+    ) -> Tuple[RepositoryInfo, Dict[str, Any]]:
         """
         Parses repository URL/identifier and fetches comprehensive repository data from GitHub REST API.
 
@@ -337,6 +376,18 @@ class GitHubService:
             Tuple of (RepositoryInfo, metadata_dict) where metadata includes rate limit info.
         """
         owner, repo = parse_github_repo(url_or_identifier)
+        full_name = f"{owner}/{repo}"
+        cache_key = cache_service.generate_key("rest", full_name, "metadata")
+
+        if use_cache:
+            cached_meta = cache_service.get(cache_key)
+            if cached_meta is not None:
+                raw_data, meta_info = cached_meta
+                repo_info = self._transform_to_repository_info(raw_data)
+                diag = dict(meta_info)
+                diag["from_cache"] = True
+                return repo_info, diag
+
         api_url = f"{self.base_url}/repos/{owner}/{repo}"
 
         try:
@@ -352,10 +403,15 @@ class GitHubService:
         rate_meta = extract_rate_limit_meta(response.headers)
         if response.status_code == 200:
             data = response.json()
-            return self._transform_to_repository_info(data), {
+            meta_info = {
                 "remaining": rate_meta.get("remaining"),
                 "reset": rate_meta.get("reset"),
+                "from_cache": False,
             }
+            if use_cache:
+                cache_service.set(cache_key, (data, meta_info))
+
+            return self._transform_to_repository_info(data), meta_info
 
         raise GitHubAPIException(
             message=f"GitHub API returned unexpected status {response.status_code}.",
@@ -375,6 +431,12 @@ class GitHubService:
                 license_name = license_data.get("name") or "Custom"
 
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        parent_data = data.get("parent") if isinstance(data.get("parent"), dict) else {}
+        source_data = data.get("source") if isinstance(data.get("source"), dict) else {}
+        is_fork_val = bool(data["fork"]) if "fork" in data and data.get("fork") is not None else None
+        repo_id_val = int(data["id"]) if isinstance(data.get("id"), int) else None
+        parent_id_val = int(parent_data["id"]) if isinstance(parent_data.get("id"), int) else None
 
         return RepositoryInfo(
             name=data.get("name", ""),
@@ -398,6 +460,11 @@ class GitHubService:
             network_count=data.get("network_count"),
             subscribers_count=data.get("subscribers_count"),
             fetched_at=now_iso,
+            repository_id=repo_id_val,
+            is_fork=is_fork_val,
+            parent_full_name=parent_data.get("full_name"),
+            parent_id=parent_id_val,
+            source_full_name=source_data.get("full_name"),
         )
 
 
