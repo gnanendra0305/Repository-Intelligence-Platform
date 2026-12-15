@@ -58,14 +58,13 @@ class CompositeIndicatorService:
         """
         # Extract records
         if isinstance(mined_data, RepositoryMiningData):
-            repo_meta = mined_data.repository.model_dump() if mined_data.repository else {}
+            repo_meta = mined_data.repository or {}
             prs = mined_data.pull_requests or []
             issues = mined_data.issues or []
             commits = mined_data.commits or []
             contributors = mined_data.contributors or []
         elif isinstance(mined_data, dict):
-            raw_repo = mined_data.get("repository") or {}
-            repo_meta = raw_repo.model_dump() if hasattr(raw_repo, "model_dump") else (raw_repo or {})
+            repo_meta = mined_data.get("repository") or {}
             prs = mined_data.get("pull_requests") or []
             issues = mined_data.get("issues") or []
             commits = mined_data.get("commits") or []
