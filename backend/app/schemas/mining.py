@@ -111,6 +111,52 @@ class MetricFieldCoverage(BaseModel):
     notes: Optional[str] = None
 
 
+class APIBudgetDiagnostics(BaseModel):
+    """
+    API budget diagnostics according to the formula:
+    Requests = Repositories × Endpoints × Pages
+    Tracks calculated requests, actual network requests, and cached requests avoided.
+    """
+    model_config = ConfigDict(extra="ignore")
+
+    repositories_count: int = Field(1, description="Number of repositories in this collection scope")
+    endpoints_called: int = Field(0, description="Count of distinct GitHub API endpoints invoked")
+    pages_requested: int = Field(0, description="Total API pages requested across all endpoints")
+    calculated_requests: int = Field(
+        0,
+        description="Theoretical requests by formula: Repositories × Endpoints × Pages"
+    )
+    actual_requests_executed: int = Field(
+        0,
+        description="Actual HTTP network requests dispatched to GitHub"
+    )
+    cached_requests_avoided: int = Field(
+        0,
+        description="Requests served from cache without consuming API quota"
+    )
+    graphql_cost_total: int = Field(0, description="Sum of GraphQL point costs incurred")
+    rate_limit_remaining: Optional[int] = Field(None, description="Remaining API quota")
+    rate_limit_limit: Optional[int] = Field(None, description="Total hourly API limit")
+    rate_limit_reset: Optional[str] = Field(None, description="Rate limit reset time UTC")
+    formula_explanation: str = Field(
+        "Requests = Repositories × Endpoints × Pages",
+        description="Budget estimation formula"
+    )
+
+
+class IncrementalSyncDiagnostics(BaseModel):
+    """Diagnostics and metrics for incremental repository data collection."""
+    model_config = ConfigDict(extra="ignore")
+
+    is_incremental: bool = Field(False, description="Whether this execution was incremental or full baseline")
+    since_timestamp: Optional[str] = Field(None, description="ISO-8601 filter timestamp used for incremental sync")
+    last_synced_at: Optional[str] = Field(None, description="Timestamp of previous sync if provided")
+    records_added: int = Field(0, description="Count of brand-new records inserted")
+    records_updated: int = Field(0, description="Count of existing records updated with fresher data")
+    records_retained: int = Field(0, description="Count of prior existing records kept unchanged")
+    total_records: int = Field(0, description="Final count of unified records after sync")
+
+
 class CollectionMetadata(BaseModel):
     """Comprehensive diagnostic and audit metadata for the mining operation."""
     repository_full_name: str = Field(..., description="Target repository identifier (owner/repo)")
@@ -130,6 +176,16 @@ class CollectionMetadata(BaseModel):
         default_factory=RateLimitInfo,
         description="Rate-limit status at termination of collection",
     )
+    api_budget: APIBudgetDiagnostics = Field(
+        default_factory=APIBudgetDiagnostics,
+        description="API budget metrics according to Requests = Repositories × Endpoints × Pages",
+    )
+    incremental_sync: IncrementalSyncDiagnostics = Field(
+        default_factory=IncrementalSyncDiagnostics,
+        description="Incremental data collection diagnostics and record counters",
+    )
+    cache_hit: bool = Field(False, description="True if any response was served from cache")
+    cached_requests_avoided: int = Field(0, description="Count of API calls saved by caching")
     errors: List[str] = Field(default_factory=list, description="Fatal or category-level error messages")
     warnings: List[str] = Field(default_factory=list, description="Diagnostic warnings")
     metric_coverage: List[MetricFieldCoverage] = Field(
@@ -174,6 +230,18 @@ class RepositoryMiningRequest(BaseModel):
             "Subset of categories to collect: "
             "['metadata', 'pull_requests', 'issues', 'commits', 'contributors']. None collects all."
         ),
+    )
+    since: Optional[str] = Field(
+        default=None,
+        description="ISO-8601 timestamp string for incremental sync. Collects records updated/created since this date.",
+    )
+    existing_data: Optional[RepositoryMiningData] = Field(
+        default=None,
+        description="Existing records from prior collections to merge incrementally without duplicates.",
+    )
+    use_cache: bool = Field(
+        default=True,
+        description="Whether to utilize and update API cache.",
     )
 
 

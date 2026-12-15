@@ -42,6 +42,23 @@ class RepositoryInfo(BaseModel):
     # Metadata
     fetched_at: str = Field(..., description="Timestamp when data was retrieved from GitHub API")
 
+    # M2.5 Identity & Fork Detection Fields (all optional for backward compatibility)
+    repository_id: Optional[int] = Field(
+        None, description="Immutable GitHub numeric repository ID for rename/move identity tracking"
+    )
+    is_fork: Optional[bool] = Field(
+        None, description="True if GitHub indicates this repository is a fork, None if unknown"
+    )
+    parent_full_name: Optional[str] = Field(
+        None, description="Immediate parent repository full name if forked"
+    )
+    parent_id: Optional[int] = Field(
+        None, description="Numeric GitHub ID of the immediate parent repository if forked"
+    )
+    source_full_name: Optional[str] = Field(
+        None, description="Root upstream source repository full name if forked"
+    )
+
 class RepositoryAnalyzeResponse(BaseModel):
     """API Response wrapper model."""
     success: bool = True

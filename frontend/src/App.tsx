@@ -27,6 +27,9 @@ interface RepositoryInfo {
   network_count?: number;
   subscribers_count?: number;
   fetched_at: string;
+  repository_id?: number | null;
+  is_fork?: boolean | null;
+  parent_full_name?: string | null;
 }
 
 // M0.1 Metric Registry Schema
@@ -60,18 +63,34 @@ interface CategoryStats {
   error_message?: string | null;
 }
 
+interface APIBudgetDiagnostics {
+  repositories_count: number;
+  endpoints_called: number;
+  pages_requested: number;
+  calculated_requests: number;
+  actual_requests_executed: number;
+  cached_requests_avoided: number;
+  graphql_cost_total: number;
+  formula_explanation: string;
+}
+
 interface MiningMetadata {
   repository_full_name: string;
   collection_timestamp: string;
   status: string;
-  is_complete: boolean;
+  is_complete?: boolean;
+  cache_hit?: boolean;
   categories: Record<string, CategoryStats>;
-  total_records_collected: number;
-  pages_fetched_total: number;
+  total_records_collected?: number;
+  pages_fetched_total?: number;
+  pages_fetched?: number;
+  api_budget?: APIBudgetDiagnostics;
   rate_limit?: {
     remaining: number | null;
     limit: number | null;
-    reset_time_utc: string | null;
+    reset_time_utc?: string | null;
+    reset_at?: string | null;
+    cost?: number;
   };
   errors: string[];
   warnings: string[];
@@ -80,7 +99,8 @@ interface MiningMetadata {
 // M0.3 Indicators & Health Index
 interface MetricValue {
   metric_id: string;
-  name: string;
+  metric_name?: string;
+  name?: string;
   raw_value: number | null;
   formatted_value: string;
   unit: string | null;
@@ -106,7 +126,7 @@ interface HealthIndexResult {
   rhi_score: number | null;
   rhi_grade: string;
   coverage_ratio: number;
-  coverage_threshold: number;
+  coverage_threshold?: number;
   coverage_sufficient: boolean;
   metrics: Record<string, MetricValue>;
   context_variables: Record<string, MetricValue>;
@@ -267,11 +287,15 @@ function formatDate(isoStr: string): { formatted: string; relative: string } {
   }
 }
 
-// Unified API fetch helper attempting relative proxy first then direct port 8000
+// Unified API fetch helper attempting relative proxy first then direct port 8000 on network/proxy error
 async function apiFetch(endpoint: string, options?: RequestInit): Promise<any> {
   const directEndpoint = `http://127.0.0.1:8000${endpoint}`;
   try {
     const res = await fetch(endpoint, options);
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      return await res.json();
+    }
     if (res.ok) return await res.json();
     const resDirect = await fetch(directEndpoint, options);
     return await resDirect.json();
@@ -288,7 +312,7 @@ async function apiFetch(endpoint: string, options?: RequestInit): Promise<any> {
 export const App: React.FC = () => {
   // Navigation Tabs
   const [activeTab, setActiveTab] = useState<'analyzer' | 'registry'>('analyzer');
-  const [activeSubTab, setActiveSubTab] = useState<'overview' | 'indicators' | 'survival' | 'report' | 'mining'>('overview');
+  const [activeSubTab, setActiveSubTab] = useState<'overview' | 'indicators' | 'survival' | 'report' | 'mining' | 'm2intel'>('overview');
 
   // Input & Status
   const [inputUrl, setInputUrl] = useState<string>('');
@@ -297,9 +321,10 @@ export const App: React.FC = () => {
   const [analysisStep, setAnalysisStep] = useState<string>('');
   const [error, setError] = useState<ApiError | null>(null);
 
-  // M0.2 State
+  // M0.2 / M2.1 State
   const [repoData, setRepoData] = useState<RepositoryInfo | null>(null);
   const [miningMetadata, setMiningMetadata] = useState<MiningMetadata | null>(null);
+  const [lastMinedData, setLastMinedData] = useState<any>(null);
   const [rateLimit, setRateLimit] = useState<{ remaining: number | null; reset: string | null } | null>(null);
 
   // M0.3 State
@@ -312,6 +337,17 @@ export const App: React.FC = () => {
 
   // M0.5 State
   const [aiReport, setAiReport] = useState<RepositoryHealthReport | null>(null);
+
+  // M2.3–M2.6 Integrated Pipeline State
+  const [m2Enrichment, setM2Enrichment] = useState<any>(null);
+  const [m2QualityReport, setM2QualityReport] = useState<any>(null);
+  const [m2SwhRecord, setM2SwhRecord] = useState<any>(null);
+  const [m2Snapshots, setM2Snapshots] = useState<any[]>([]);
+  const [m2ReplayResult, setM2ReplayResult] = useState<any>(null);
+  const [m2CompareResult, setM2CompareResult] = useState<any>(null);
+  const [m2SurvivorshipReport, setM2SurvivorshipReport] = useState<any>(null);
+  const [m2Loading, setM2Loading] = useState<boolean>(false);
+  const [m2Error, setM2Error] = useState<string | null>(null);
 
   // Raw Schema Drawer
   const [showRawJson, setShowRawJson] = useState<boolean>(false);
@@ -376,15 +412,25 @@ export const App: React.FC = () => {
     setError(null);
     setRepoData(null);
     setMiningMetadata(null);
+    setLastMinedData(null);
     setIndicators(null);
     setSingleSurvival(null);
     setAiReport(null);
+    setM2Enrichment(null);
+    setM2QualityReport(null);
+    setM2SwhRecord(null);
+    setM2Snapshots([]);
+    setM2ReplayResult(null);
+    setM2CompareResult(null);
+    setM2SurvivorshipReport(null);
+    setM2Error(null);
 
     try {
-      // Step 1: M0.2 Mining (REST or GraphQL)
-      setAnalysisStep('Mining GitHub repository data (M0.2)...');
+      // Step 1: M0.2 / M2.1 Mining (REST or GraphQL)
+      setAnalysisStep('Mining GitHub repository data (M2.1)...');
       let minedDataContainer: any = null;
       let repoInfoObj: RepositoryInfo | null = null;
+      let minedCategories: Record<string, CategoryStats> = {};
 
       if (miningMode === 'graphql') {
         const gqlRes = await apiFetch('/api/repository/mine/graphql', {
@@ -399,6 +445,26 @@ export const App: React.FC = () => {
         minedDataContainer = gqlRes.data;
         repoInfoObj = gqlRes.data?.repository;
         setRepoData(repoInfoObj);
+        if (gqlRes.metadata) {
+          minedCategories = gqlRes.metadata.categories || {};
+          const totalCount =
+            (minedDataContainer?.pull_requests?.length || 0) +
+            (minedDataContainer?.issues?.length || 0) +
+            (minedDataContainer?.commits?.length || 0) +
+            (minedDataContainer?.contributors?.length || 0);
+          setMiningMetadata({
+            ...gqlRes.metadata,
+            is_complete: gqlRes.metadata.status === 'complete',
+            total_records_collected: totalCount,
+            pages_fetched_total: gqlRes.metadata.pages_fetched,
+          });
+          if (gqlRes.metadata.rate_limit) {
+            setRateLimit({
+              remaining: gqlRes.metadata.rate_limit.remaining,
+              reset: gqlRes.metadata.rate_limit.reset_at || null,
+            });
+          }
+        }
       } else {
         // Default: REST Mining
         const mineRes = await apiFetch('/api/repository/mine', {
@@ -412,6 +478,7 @@ export const App: React.FC = () => {
           repoInfoObj = mineRes.data.repository;
           setRepoData(repoInfoObj);
           setMiningMetadata(mineRes.metadata);
+          minedCategories = mineRes.metadata?.categories || {};
           if (mineRes.metadata?.rate_limit) {
             setRateLimit({
               remaining: mineRes.metadata.rate_limit.remaining,
@@ -438,6 +505,7 @@ export const App: React.FC = () => {
       if (!repoInfoObj) {
         throw new Error('Repository metadata could not be resolved.');
       }
+      setLastMinedData(minedDataContainer);
 
       // Step 2: M0.3 Indicator Calculation
       setAnalysisStep('Computing Composite Indicators & RHI (M0.3)...');
@@ -488,6 +556,32 @@ export const App: React.FC = () => {
         console.warn('Report generation error:', repErr);
       }
 
+      // Step 4b: M2.3–M2.6 Quality, Snapshots & Archival Context (non-blocking)
+      setAnalysisStep('Running M2.5 Data Quality & Snapshot Checks...');
+      try {
+        const [qRes, snapListRes] = await Promise.all([
+          apiFetch('/api/quality/evaluate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: cleanUrl,
+              mining_data: minedDataContainer,
+              category_stats: minedCategories,
+              collection_source: miningMode,
+            }),
+          }),
+          apiFetch(`/api/snapshots?url=${encodeURIComponent(cleanUrl)}`),
+        ]);
+        if (qRes && qRes.success && qRes.report) {
+          setM2QualityReport(qRes.report);
+        }
+        if (snapListRes && snapListRes.success && Array.isArray(snapListRes.snapshots)) {
+          setM2Snapshots(snapListRes.snapshots);
+        }
+      } catch (m2Err) {
+        console.warn('M2 quality/snapshot check warning:', m2Err);
+      }
+
       // Automatically focus on Overview after successful analysis
       setActiveSubTab('overview');
     } catch (err: any) {
@@ -535,9 +629,165 @@ export const App: React.FC = () => {
     setError(null);
     setRepoData(null);
     setMiningMetadata(null);
+    setLastMinedData(null);
     setIndicators(null);
     setSingleSurvival(null);
     setAiReport(null);
+    setM2Enrichment(null);
+    setM2QualityReport(null);
+    setM2SwhRecord(null);
+    setM2Snapshots([]);
+    setM2ReplayResult(null);
+    setM2CompareResult(null);
+    setM2SurvivorshipReport(null);
+    setM2Error(null);
+  };
+
+  // On-demand M2.3–M2.6 Pipeline Enrichment, Snapshot & Survivorship Actions
+  const runM2EnrichmentAndSwh = async () => {
+    if (!repoData) return;
+    const target = repoData.full_name || inputUrl.trim();
+    setM2Loading(true);
+    setM2Error(null);
+    try {
+      const [enrRes, swhRes, snapListRes] = await Promise.all([
+        apiFetch('/api/enrichment/collect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: target, use_cache: true, save_snapshot: false }),
+        }),
+        apiFetch('/api/archive/software-heritage/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: target,
+            verify_github: false,
+            github_repository_id: repoData.repository_id ?? null,
+            use_cache: true,
+            save_history: true,
+          }),
+        }),
+        apiFetch(`/api/snapshots?url=${encodeURIComponent(target)}`),
+      ]);
+      if (enrRes?.data) setM2Enrichment(enrRes.data);
+      if (swhRes?.record) setM2SwhRecord(swhRes.record);
+      if (snapListRes?.snapshots) setM2Snapshots(snapListRes.snapshots);
+    } catch (err: any) {
+      setM2Error(err?.message || 'Failed to run external enrichment and Software Heritage checks.');
+    } finally {
+      setM2Loading(false);
+    }
+  };
+
+  const handleSaveSnapshot = async () => {
+    if (!repoData || !lastMinedData) return;
+    setM2Loading(true);
+    setM2Error(null);
+    try {
+      const res = await apiFetch('/api/snapshots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: repoData.full_name || inputUrl.trim(),
+          collector_mode: miningMode,
+          mining_data: lastMinedData,
+          external_enrichment: m2Enrichment || null,
+          category_stats: miningMetadata?.categories || {},
+        }),
+      });
+      if (!res?.success) {
+        throw new Error(res?.message || 'Snapshot could not be persisted.');
+      }
+      if (res.snapshot?.quality_report) {
+        setM2QualityReport(res.snapshot.quality_report);
+      }
+      const snapListRes = await apiFetch(`/api/snapshots?url=${encodeURIComponent(repoData.full_name)}`);
+      if (snapListRes?.snapshots) setM2Snapshots(snapListRes.snapshots);
+    } catch (err: any) {
+      setM2Error(err?.message || 'Snapshot persistence failed.');
+    } finally {
+      setM2Loading(false);
+    }
+  };
+
+  const handleReplayLatestSnapshot = async () => {
+    if (!repoData || m2Snapshots.length === 0) return;
+    const latestTs = m2Snapshots[m2Snapshots.length - 1].snapshot_timestamp;
+    setM2Loading(true);
+    setM2Error(null);
+    try {
+      const repRes = await apiFetch(
+        `/api/snapshots/replay?url=${encodeURIComponent(repoData.full_name)}&timestamp=${encodeURIComponent(latestTs)}&evaluate_indicators=true`
+      );
+      if (repRes?.success) {
+        setM2ReplayResult(repRes);
+      } else {
+        throw new Error(repRes?.message || 'Failed to replay snapshot.');
+      }
+      const qRes = await apiFetch(
+        `/api/snapshots/quality?url=${encodeURIComponent(repoData.full_name)}&timestamp=${encodeURIComponent(latestTs)}`
+      );
+      if (qRes?.report) setM2QualityReport(qRes.report);
+    } catch (err: any) {
+      setM2Error(err?.message || 'Snapshot replay error.');
+    } finally {
+      setM2Loading(false);
+    }
+  };
+
+  const handleCompareSnapshots = async () => {
+    if (!repoData || m2Snapshots.length < 2) return;
+    const tsA = m2Snapshots[m2Snapshots.length - 2].snapshot_timestamp;
+    const tsB = m2Snapshots[m2Snapshots.length - 1].snapshot_timestamp;
+    setM2Loading(true);
+    setM2Error(null);
+    try {
+      const cmpRes = await apiFetch(
+        `/api/snapshots/compare?url=${encodeURIComponent(repoData.full_name)}&timestamp_a=${encodeURIComponent(tsA)}&timestamp_b=${encodeURIComponent(tsB)}`
+      );
+      if (cmpRes?.repository_full_name) {
+        setM2CompareResult(cmpRes);
+      } else {
+        throw new Error(cmpRes?.message || 'Failed to compare snapshots.');
+      }
+    } catch (err: any) {
+      setM2Error(err?.message || 'Snapshot comparison error.');
+    } finally {
+      setM2Loading(false);
+    }
+  };
+
+  const handleRunSurvivorshipCheck = async () => {
+    if (!repoData) return;
+    setM2Loading(true);
+    setM2Error(null);
+    try {
+      const survRes = await apiFetch('/api/analysis/survivorship-bias', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cohort_name: `ui_check_${repoData.full_name}`,
+          repositories: [
+            {
+              url: repoData.full_name,
+              github_repository_id: repoData.repository_id ?? null,
+              github_availability: 'accessible',
+              swh_status: m2SwhRecord?.swh_status || 'not_checked',
+              has_local_snapshot_evidence: m2Snapshots.length > 0,
+            },
+          ],
+        }),
+      });
+      if (survRes?.cohort_name) {
+        setM2SurvivorshipReport(survRes);
+      } else {
+        throw new Error(survRes?.message || 'Survivorship check failed.');
+      }
+    } catch (err: any) {
+      setM2Error(err?.message || 'Survivorship bias check failed.');
+    } finally {
+      setM2Loading(false);
+    }
   };
 
   const handleResetFilters = () => {
@@ -854,7 +1104,14 @@ export const App: React.FC = () => {
                   className={`sub-tab-btn ${activeSubTab === 'mining' ? 'active' : ''}`}
                   onClick={() => setActiveSubTab('mining')}
                 >
-                  📦 M0.2 Mining Diagnostics
+                  📦 M0.2 / M2.1 Mining
+                </button>
+                <button
+                  type="button"
+                  className={`sub-tab-btn ${activeSubTab === 'm2intel' ? 'active' : ''}`}
+                  onClick={() => setActiveSubTab('m2intel')}
+                >
+                  🛡️ M2 Quality, Snapshots &amp; SWH
                 </button>
               </div>
 
@@ -947,7 +1204,7 @@ export const App: React.FC = () => {
                               {(indicators.coverage_ratio * 100).toFixed(1)}%
                             </div>
                             <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
-                              Min threshold: {(indicators.coverage_threshold * 100).toFixed(0)}%
+                              Min threshold: {((indicators.coverage_threshold ?? 0.4) * 100).toFixed(0)}%
                             </span>
                           </div>
                         </div>
@@ -994,7 +1251,7 @@ export const App: React.FC = () => {
                               {Object.entries(indicators.metrics).map(([mid, m]) => (
                                 <tr key={mid}>
                                   <td><span className="metric-id-pill">{m.metric_id}</span></td>
-                                  <td style={{ fontWeight: 600 }}>{m.name}</td>
+                                  <td style={{ fontWeight: 600 }}>{m.metric_name || m.name || m.metric_id}</td>
                                   <td>{m.formatted_value}</td>
                                   <td>
                                     {m.normalized_score !== null ? (
@@ -1249,29 +1506,233 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {/* SUB-VIEW 5: M0.2 MINING DIAGNOSTICS */}
+              {/* SUB-VIEW 5: M0.2 / M2.1 MINING & BUDGET DIAGNOSTICS */}
               {activeSubTab === 'mining' && (
                 <div style={{ marginTop: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
                   <div className="metric-card-item">
-                    <span className="formula-heading">M0.2 Collection Engine Diagnostics</span>
+                    <span className="formula-heading">M0.2 / M2.1 Collection Engine &amp; Budget Diagnostics</span>
                     <h3 className="metric-heading" style={{ marginTop: '0.25rem' }}>
                       Status: {miningMetadata?.status || 'Active Collection'} ({miningMetadata?.is_complete ? 'Complete' : 'Partial / Capped'})
+                      {miningMetadata?.cache_hit ? ' • Cache Hit' : ''}
                     </h3>
 
                     {miningMetadata && (
                       <div className="stats-grid" style={{ marginTop: '1rem' }}>
                         <div className="stat-box">
                           <span className="stat-label">Total Records</span>
-                          <span className="stat-value">{miningMetadata.total_records_collected}</span>
-                          <span className="stat-sub">{miningMetadata.pages_fetched_total} total pages fetched</span>
+                          <span className="stat-value">{miningMetadata.total_records_collected ?? 0}</span>
+                          <span className="stat-sub">{miningMetadata.pages_fetched_total ?? miningMetadata.pages_fetched ?? 0} total pages fetched</span>
                         </div>
-                        {Object.entries(miningMetadata.categories).map(([cat, stats]) => (
+                        {miningMetadata.api_budget && (
+                          <div className="stat-box">
+                            <span className="stat-label">M2.1 API Budget</span>
+                            <span className="stat-value">{miningMetadata.api_budget.actual_requests_executed}</span>
+                            <span className="stat-sub">
+                              Cached avoided: {miningMetadata.api_budget.cached_requests_avoided}
+                              {miningMetadata.api_budget.graphql_cost_total > 0 && ` • GQL Cost: ${miningMetadata.api_budget.graphql_cost_total}`}
+                            </span>
+                          </div>
+                        )}
+                        {Object.entries(miningMetadata.categories || {}).map(([cat, stats]) => (
                           <div key={cat} className="stat-box">
                             <span className="stat-label" style={{ textTransform: 'capitalize' }}>{cat.replace(/_/g, ' ')}</span>
                             <span className="stat-value">{stats.records_count}</span>
-                            <span className="stat-sub">{stats.pages_fetched} pages ({stats.status})</span>
+                            <span className="stat-sub">{stats.pages_fetched} pages ({stats.status}{stats.has_more ? ', capped' : ''})</span>
                           </div>
                         ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-VIEW 6: M2.3–M2.6 QUALITY, SNAPSHOTS, ENRICHMENT & SOFTWARE HERITAGE */}
+              {activeSubTab === 'm2intel' && (
+                <div style={{ marginTop: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                  <div className="metric-card-item">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                      <div>
+                        <span className="formula-heading">M2.3 – M2.6 Data Quality, Snapshots &amp; Archival Pipeline</span>
+                        <h3 className="metric-heading" style={{ marginTop: '0.25rem' }}>
+                          {repoData.full_name}
+                          {repoData.repository_id ? ` (GitHub ID: ${repoData.repository_id})` : ''}
+                        </h3>
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <button type="button" className="sample-pill" onClick={runM2EnrichmentAndSwh} disabled={m2Loading}>
+                          {m2Loading ? 'Working...' : 'Run Enrichment & SWH Check'}
+                        </button>
+                        <button type="button" className="sample-pill" onClick={handleSaveSnapshot} disabled={m2Loading || !lastMinedData}>
+                          Save Snapshot (M2.4)
+                        </button>
+                        <button type="button" className="sample-pill" onClick={handleReplayLatestSnapshot} disabled={m2Loading || m2Snapshots.length === 0}>
+                          Replay Latest
+                        </button>
+                        <button type="button" className="sample-pill" onClick={handleCompareSnapshots} disabled={m2Loading || m2Snapshots.length < 2}>
+                          Compare Last 2
+                        </button>
+                        <button type="button" className="sample-pill" onClick={handleRunSurvivorshipCheck} disabled={m2Loading}>
+                          Survivorship Check (M2.6)
+                        </button>
+                      </div>
+                    </div>
+
+                    {m2Error && (
+                      <div className="validation-callout" style={{ marginTop: '0.75rem', borderColor: 'var(--accent-rose)' }}>
+                        <strong>⚠️ M2 Action Error:</strong> {m2Error}
+                      </div>
+                    )}
+
+                    {/* M2.5 Data Quality Summary */}
+                    {m2QualityReport && (
+                      <div style={{ marginTop: '1rem' }}>
+                        <div className="stats-grid">
+                          <div className="stat-box">
+                            <span className="stat-label">M2.5 Quality Status</span>
+                            <span className="stat-value" style={{ textTransform: 'uppercase' }}>{m2QualityReport.overall_status}</span>
+                            <span className="stat-sub">{m2QualityReport.status_rule_explanation}</span>
+                          </div>
+                          <div className="stat-box">
+                            <span className="stat-label">Fork Status</span>
+                            <span className="stat-value">{m2QualityReport.fork_info?.fork_classification || 'unknown'}</span>
+                            <span className="stat-sub">
+                              {m2QualityReport.fork_info?.parent_full_name
+                                ? `Parent: ${m2QualityReport.fork_info.parent_full_name}`
+                                : 'No upstream parent recorded'}
+                            </span>
+                          </div>
+                          <div className="stat-box">
+                            <span className="stat-label">Rename / Move Continuity</span>
+                            <span className="stat-value">{m2QualityReport.rename_info?.renamed_or_moved ? 'Renamed' : 'Consistent'}</span>
+                            <span className="stat-sub">
+                              ID: {m2QualityReport.rename_info?.repository_id ?? 'N/A'} ({m2QualityReport.rename_info?.identity_source})
+                            </span>
+                          </div>
+                          <div className="stat-box">
+                            <span className="stat-label">M2.4 Domain Coverage</span>
+                            <span className="stat-value">{((m2QualityReport.data_availability?.coverage_ratio ?? 0) * 100).toFixed(0)}%</span>
+                            <span className="stat-sub">
+                              Missing: {(m2QualityReport.missing_fields || []).join(', ') || 'None'}
+                            </span>
+                          </div>
+                        </div>
+
+                        {(m2QualityReport.incomplete_collection_warnings || []).length > 0 && (
+                          <div className="validation-callout" style={{ marginTop: '0.75rem' }}>
+                            <strong>Quality Notes &amp; Warnings:</strong>
+                            <ul style={{ margin: '0.4rem 0 0 1.2rem' }}>
+                              {m2QualityReport.incomplete_collection_warnings.map((w: string, i: number) => (
+                                <li key={i}>{w}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* M2.3 & M2.6 Enrichment + Software Heritage */}
+                  {(m2Enrichment || m2SwhRecord || m2SurvivorshipReport) && (
+                    <div className="metric-card-item">
+                      <span className="formula-heading">M2.3 External Enrichment &amp; M2.6 Software Heritage Archival Evidence</span>
+                      <div className="stats-grid" style={{ marginTop: '0.75rem' }}>
+                        {m2Enrichment && (
+                          <>
+                            <div className="stat-box">
+                              <span className="stat-label">OpenSSF Scorecard</span>
+                              <span className="stat-value">
+                                {m2Enrichment.scorecard?.overall_score !== null && m2Enrichment.scorecard?.overall_score !== undefined
+                                  ? `${m2Enrichment.scorecard.overall_score}/10`
+                                  : m2Enrichment.scorecard?.status || 'unavailable'}
+                              </span>
+                              <span className="stat-sub">
+                                Checks: {m2Enrichment.scorecard?.available_checks_count ?? 0} available
+                              </span>
+                            </div>
+                            <div className="stat-box">
+                              <span className="stat-label">deps.dev v3</span>
+                              <span className="stat-value">{m2Enrichment.deps_dev?.packages_identified_count ?? 0} pkg(s)</span>
+                              <span className="stat-sub">
+                                Status: {m2Enrichment.deps_dev?.status}
+                                {m2Enrichment.deps_dev?.packages?.[0]?.dependent_count !== null && m2Enrichment.deps_dev?.packages?.[0]?.dependent_count !== undefined
+                                  ? ` • Dependents: ${m2Enrichment.deps_dev.packages[0].dependent_count}`
+                                  : ''}
+                              </span>
+                            </div>
+                            <div className="stat-box">
+                              <span className="stat-label">ecosyste.ms</span>
+                              <span className="stat-value">{m2Enrichment.ecosystems?.packages_identified_count ?? 0} pkg(s)</span>
+                              <span className="stat-sub">Status: {m2Enrichment.ecosystems?.status}</span>
+                            </div>
+                          </>
+                        )}
+                        {m2SwhRecord && (
+                          <div className="stat-box">
+                            <span className="stat-label">Software Heritage (M2.6)</span>
+                            <span className="stat-value">{m2SwhRecord.swh_status}</span>
+                            <span className="stat-sub">
+                              Visits: {m2SwhRecord.total_visits_observed ?? 'N/A'} • Class: {m2SwhRecord.archival_classification}
+                            </span>
+                          </div>
+                        )}
+                        {m2SurvivorshipReport && (
+                          <div className="stat-box">
+                            <span className="stat-label">Survivorship Bias Risk</span>
+                            <span className="stat-value">{m2SurvivorshipReport.bias_risk_level}</span>
+                            <span className="stat-sub">
+                              Verified GitHub: {m2SurvivorshipReport.verified_github_repositories_count}/{m2SurvivorshipReport.total_repositories} • SWH: {m2SurvivorshipReport.swh_archived_total_count}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* M2.4 Snapshots List, Replay & Comparison */}
+                  <div className="metric-card-item">
+                    <span className="formula-heading">M2.4 Longitudinal Snapshots ({m2Snapshots.length} saved)</span>
+                    {m2Snapshots.length > 0 ? (
+                      <div style={{ overflowX: 'auto', marginTop: '0.75rem' }}>
+                        <table className="analysis-table">
+                          <thead>
+                            <tr>
+                              <th>Snapshot ID</th>
+                              <th>UTC Timestamp</th>
+                              <th>Source</th>
+                              <th>Status</th>
+                              <th>Coverage</th>
+                              <th>Contributors (HMAC)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {m2Snapshots.map((s: any) => (
+                              <tr key={s.snapshot_id}>
+                                <td><span className="metric-id-pill">{s.snapshot_id}</span></td>
+                                <td>{s.snapshot_timestamp}</td>
+                                <td>{s.collection_source}</td>
+                                <td>{s.collection_status}</td>
+                                <td>{((s.coverage_ratio ?? 0) * 100).toFixed(0)}%</td>
+                                <td>{s.contributors_count}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <p style={{ marginTop: '0.5rem', color: 'var(--text-dim)', fontSize: '0.85rem' }}>
+                        No M2.4 snapshots saved yet for this repository. Click &ldquo;Save Snapshot (M2.4)&rdquo; above to persist one.
+                      </p>
+                    )}
+                    {m2ReplayResult && (
+                      <div className="validation-callout" style={{ marginTop: '0.75rem' }}>
+                        <strong>Offline Replay Verified:</strong> Snapshot {m2ReplayResult.snapshot?.snapshot_timestamp} replayed from local disk
+                        {m2ReplayResult.snapshot?.pseudonymization?.warning ? ` • ${m2ReplayResult.snapshot.pseudonymization.warning}` : ''}
+                      </div>
+                    )}
+                    {m2CompareResult && (
+                      <div className="validation-callout" style={{ marginTop: '0.75rem' }}>
+                        <strong>Comparison ({m2CompareResult.timestamp_earlier} → {m2CompareResult.timestamp_later}):</strong>{' '}
+                        Stars delta: {m2CompareResult.stars_delta ?? 'N/A'} • Contributors retained: {m2CompareResult.retained_contributors_count} • New: {m2CompareResult.new_contributors_count}
                       </div>
                     )}
                   </div>
